@@ -183,6 +183,11 @@ class QueryResult:
         """
         Get the query result as a Polars DataFrame.
 
+        On the pybind backend, other Python threads keep running while the Arrow
+        batches are built (except for results of query_as_arrow(), which are
+        already Arrow), and calls on this result from another thread raise
+        RuntimeError until it returns.
+
         Returns
         -------
         polars.DataFrame
@@ -208,6 +213,11 @@ class QueryResult:
     ) -> pa.Table:
         """
         Get the query result as a PyArrow Table.
+
+        On the pybind backend, other Python threads keep running while the batches
+        are built (except for results of query_as_arrow(), which are already
+        Arrow), and calls on this result from another thread raise RuntimeError
+        until it returns.
 
         Parameters
         ----------

@@ -1,5 +1,6 @@
 #include "include/py_query_result.h"
 
+#include <cerrno>
 #include <string>
 
 #include "cached_import/py_cached_import.h"
@@ -57,6 +58,9 @@ PyQueryResultState& PyQueryResult::refState() const {
         throw RuntimeException("Query result is closed.");
     }
     state->ref();
+    if (state->inUse.load()) {
+        throw RuntimeException("Query result is in use by another thread.");
+    }
     return *state;
 }
 
@@ -76,6 +80,26 @@ py::list PyQueryResult::getNext() {
 bool PyQueryResult::hasNextQueryResult() {
     return refState().ref().hasNextQueryResult();
 }
+
+namespace {
+
+// Marks the result in use for a call that reads it with the GIL released. With the GIL held,
+// refState() has already refused a second caller, so the exchange only decides without it.
+class ResultInUse {
+public:
+    explicit ResultInUse(PyQueryResultState& state) : state{state} {
+        if (state.inUse.exchange(true)) {
+            throw RuntimeException("Query result is in use by another thread.");
+        }
+    }
+    ~ResultInUse() { state.inUse.store(false); }
+    DELETE_COPY_AND_MOVE(ResultInUse);
+
+private:
+    PyQueryResultState& state;
+};
+
+} // namespace
 
 std::unique_ptr<PyQueryResult> PyQueryResult::getNextQueryResult() {
     auto& stateRef = refState();
@@ -114,6 +138,114 @@ py::dict buildCSRResult(lbug::main::ArrowQueryResult::CSRArrowArrays arrays) {
         result["edge_ids"] = py::none();
     }
     return result;
+}
+
+} // namespace
+
+// The Arrow C stream interface, as the Arrow specification defines it.
+#ifndef ARROW_C_STREAM_INTERFACE
+#define ARROW_C_STREAM_INTERFACE
+struct ArrowArrayStream {
+    int (*get_schema)(struct ArrowArrayStream*, struct ArrowSchema* out);
+    int (*get_next)(struct ArrowArrayStream*, struct ArrowArray* out);
+    const char* (*get_last_error)(struct ArrowArrayStream*);
+    void (*release)(struct ArrowArrayStream*);
+    void* private_data;
+};
+#endif
+
+namespace {
+
+// Serves batches built in advance. pyarrow calls the stream without the GIL and may release it
+// on any thread, so this must never hold Python objects.
+struct BatchStreamData {
+    std::unique_ptr<ArrowSchema> schema;
+    std::vector<ArrowArray> arrays;
+    size_t next = 0;
+
+    ~BatchStreamData() {
+        if (schema != nullptr && schema->release != nullptr) {
+            schema->release(schema.get());
+        }
+        for (auto i = next; i < arrays.size(); i++) {
+            if (arrays[i].release != nullptr) {
+                arrays[i].release(&arrays[i]);
+            }
+        }
+    }
+};
+
+// pyarrow asks for the schema once, when it imports the stream.
+int batchStreamGetSchema(ArrowArrayStream* stream, ArrowSchema* out) {
+    auto* data = static_cast<BatchStreamData*>(stream->private_data);
+    if (data->schema->release == nullptr) {
+        return EINVAL;
+    }
+    *out = *data->schema;
+    data->schema->release = nullptr;
+    return 0;
+}
+
+int batchStreamGetNext(ArrowArrayStream* stream, ArrowArray* out) {
+    auto* data = static_cast<BatchStreamData*>(stream->private_data);
+    if (data->next == data->arrays.size()) {
+        out->release = nullptr;
+        return 0;
+    }
+    *out = data->arrays[data->next];
+    data->arrays[data->next].release = nullptr;
+    data->next++;
+    return 0;
+}
+
+const char* batchStreamGetLastError(ArrowArrayStream* /*stream*/) {
+    return nullptr;
+}
+
+void batchStreamRelease(ArrowArrayStream* stream) {
+    delete static_cast<BatchStreamData*>(stream->private_data);
+    stream->release = nullptr;
+}
+
+// Builds every batch with the GIL released, then hands them to pyarrow in one
+// import, so another Python thread waits for the GIL once rather than per batch.
+py::object exportArrowTable(QueryResult& queryResult, const std::vector<LogicalType>& types,
+    const std::vector<std::string>& names, std::int64_t chunkSize, bool fallbackExtensionTypes) {
+    auto data = std::make_unique<BatchStreamData>();
+    {
+        py::gil_scoped_release release;
+        while (queryResult.hasNext()) {
+            ArrowRowBatch rowBatch(types, chunkSize, fallbackExtensionTypes);
+            for (std::int64_t rows = 0; rows < chunkSize && queryResult.hasNext(); rows++) {
+                rowBatch.append(*queryResult.getNext());
+            }
+            auto array = rowBatch.toArray(types);
+            try {
+                data->arrays.push_back(array);
+            } catch (...) {
+                if (array.release != nullptr) {
+                    array.release(&array);
+                }
+                throw;
+            }
+        }
+        // Built here rather than in get_schema, so a type Arrow can't represent raises as before.
+        data->schema = ArrowConverter::toArrowSchema(types, names, fallbackExtensionTypes);
+    }
+    auto readerImportFunc = importCache->pyarrow.lib.RecordBatchReader._import_from_c();
+    ArrowArrayStream stream{batchStreamGetSchema, batchStreamGetNext, batchStreamGetLastError,
+        batchStreamRelease, data.release()};
+    py::object reader;
+    try {
+        reader = readerImportFunc((std::uint64_t)&stream);
+    } catch (...) {
+        // pyarrow takes the stream over by clearing its release callback; free it if it didn't.
+        if (stream.release != nullptr) {
+            stream.release(&stream);
+        }
+        throw;
+    }
+    return reader.attr("read_all")();
 }
 
 } // namespace
@@ -337,39 +469,14 @@ py::object PyQueryResult::getAsDF() {
     return QueryResultConverter(&refState().ref()).toDF();
 }
 
-void PyQueryResult::getNextArrowChunk(const std::vector<LogicalType>& types,
-    const std::vector<std::string>& names, py::list& batches, std::int64_t chunkSize,
-    bool fallbackExtensionTypes) {
-    auto& queryResult = refState().ref();
-    auto rowBatch = std::make_unique<ArrowRowBatch>(types, chunkSize, fallbackExtensionTypes);
-    auto rowBatchSize = 0u;
-    while (rowBatchSize < chunkSize) {
-        if (!queryResult.hasNext()) {
-            break;
-        }
-        auto tuple = queryResult.getNext();
-        rowBatch->append(*tuple);
-        rowBatchSize++;
-    }
-    auto data = rowBatch->toArray(types);
-    auto batchImportFunc = importCache->pyarrow.lib.RecordBatch._import_from_c();
-    auto schema = ArrowConverter::toArrowSchema(types, names, fallbackExtensionTypes);
-    batches.append(batchImportFunc((std::uint64_t)&data, (std::uint64_t)schema.get()));
-}
-
-py::object PyQueryResult::getArrowChunks(const std::vector<LogicalType>& types,
-    const std::vector<std::string>& names, std::int64_t chunkSize, bool fallbackExtensionTypes) {
-    auto& queryResult = refState().ref();
-    py::list batches;
-    while (queryResult.hasNext()) {
-        getNextArrowChunk(types, names, batches, chunkSize, fallbackExtensionTypes);
-    }
-    return batches;
-}
-
+// Not a call_guard: the result state is pinned before the GIL is released, and the batches are
+// handed to pyarrow after it is reacquired.
 lbug::pyarrow::Table PyQueryResult::getAsArrow(std::int64_t chunkSize,
     bool fallbackExtensionTypes) {
+    // Keeps the result alive while the GIL is released, even if another thread closes it.
+    auto keepAlive = state;
     auto& queryResult = refState().ref();
+    ResultInUse inUse(*keepAlive);
     if (queryResult.getType() == QueryResultType::ARROW) {
         auto types = queryResult.getColumnDataTypes();
         auto names = queryResult.getColumnNames();
@@ -386,14 +493,9 @@ lbug::pyarrow::Table PyQueryResult::getAsArrow(std::int64_t chunkSize,
         auto schemaObj = schemaImportFunc((std::uint64_t)schema.get());
         return py::cast<lbug::pyarrow::Table>(fromBatchesFunc(batches, schemaObj));
     }
-    auto types = queryResult.getColumnDataTypes();
-    auto names = queryResult.getColumnNames();
-    py::list batches = getArrowChunks(types, names, chunkSize, fallbackExtensionTypes);
-    auto schema = ArrowConverter::toArrowSchema(types, names, fallbackExtensionTypes);
-    auto fromBatchesFunc = importCache->pyarrow.lib.Table.from_batches();
-    auto schemaImportFunc = importCache->pyarrow.lib.Schema._import_from_c();
-    auto schemaObj = schemaImportFunc((std::uint64_t)schema.get());
-    return py::cast<lbug::pyarrow::Table>(fromBatchesFunc(batches, schemaObj));
+    return py::cast<lbug::pyarrow::Table>(
+        exportArrowTable(queryResult, queryResult.getColumnDataTypes(),
+            queryResult.getColumnNames(), chunkSize, fallbackExtensionTypes));
 }
 
 py::dict PyQueryResult::getCSR() {

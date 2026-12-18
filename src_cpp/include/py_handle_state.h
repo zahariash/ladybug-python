@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -92,6 +93,10 @@ struct PyQueryResultState {
     std::shared_ptr<PyQueryResultState> parent;
     std::unique_ptr<lbug::main::QueryResult> owned;
     lbug::main::QueryResult* borrowed = nullptr;
+    // Set while a call reads the result with the GIL released, so that other calls on the result
+    // raise instead of racing its iterator. It is only read and set with the GIL held; a
+    // free-threaded build would need a lock here.
+    std::atomic<bool> inUse{false};
 
     lbug::main::QueryResult& ref() const {
         auto* result = owned != nullptr ? owned.get() : borrowed;

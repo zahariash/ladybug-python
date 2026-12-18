@@ -118,6 +118,15 @@ class PyarrowCachedItem : public PythonCachedItem {
         PythonCachedItem _import_from_c;
     };
 
+    class RecordBatchReaderCachedItem : public PythonCachedItem {
+    public:
+        explicit RecordBatchReaderCachedItem(PythonCachedItem* parent)
+            : PythonCachedItem("RecordBatchReader", parent),
+              _import_from_c("_import_from_c", this) {}
+
+        PythonCachedItem _import_from_c;
+    };
+
     class SchemaCachedItem : public PythonCachedItem {
     public:
         explicit SchemaCachedItem(PythonCachedItem* parent)
@@ -139,11 +148,12 @@ class PyarrowCachedItem : public PythonCachedItem {
     class LibCachedItem : public PythonCachedItem {
     public:
         explicit LibCachedItem(PythonCachedItem* parent)
-            : PythonCachedItem("lib", parent), Array(this), RecordBatch(this), Schema(this),
-              Table(this) {}
+            : PythonCachedItem("lib", parent), Array(this), RecordBatch(this),
+              RecordBatchReader(this), Schema(this), Table(this) {}
 
         ArrayCachedItem Array;
         RecordBatchCachedItem RecordBatch;
+        RecordBatchReaderCachedItem RecordBatchReader;
         SchemaCachedItem Schema;
         TableCachedItem Table;
     };
