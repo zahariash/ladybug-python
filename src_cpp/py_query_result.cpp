@@ -103,9 +103,7 @@ private:
 
 std::unique_ptr<PyQueryResult> PyQueryResult::getNextQueryResult() {
     auto& stateRef = refState();
-    py::gil_scoped_release release;
     auto nextQueryResult = stateRef.ref().getNextQueryResult();
-    py::gil_scoped_acquire acquire;
     auto pyQueryResult = std::make_unique<PyQueryResult>();
     pyQueryResult->state = std::make_shared<PyQueryResultState>();
     pyQueryResult->state->connection = stateRef.connection;
