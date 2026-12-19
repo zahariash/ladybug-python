@@ -164,6 +164,11 @@ class QueryResult:
         """
         Get the query result as a Pandas DataFrame.
 
+        On the pybind backend, calls on this result from another thread, other
+        than close(), raise RuntimeError until it returns. When every column holds
+        integers, floats, dates, timestamps, intervals, bools, strings or JSON,
+        other Python threads keep running while the result is read.
+
         Returns
         -------
         pandas.DataFrame
