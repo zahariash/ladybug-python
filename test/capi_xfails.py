@@ -92,6 +92,9 @@ CAPI_XFAILS = frozenset(
         "test/test_json.py::test_get_as_df_json_empty_result",
         "test/test_json.py::test_get_as_df_json_extract",
         "test/test_json.py::test_get_as_df_json_list",
+        # The C API backend builds DataFrames through the engine's Arrow export, which
+        # refuses UINT128.
+        "test/test_df.py::test_get_df_uint128",
         # C API temporal conversion still differs from pybind for torch geometric export.
         "test/test_torch_geometric.py::test_to_torch_geometric_homogeneous_graph",
         "test/test_torch_geometric.py::test_to_torch_geometric_heterogeneous_graph",

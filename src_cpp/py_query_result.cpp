@@ -182,6 +182,10 @@ py::object PyQueryResult::convertValueToPyObject(const Value& value) {
         py::object largeInt = Decimal(int128_string);
         return largeInt;
     }
+    case LogicalTypeID::UINT128: {
+        auto Decimal = importCache->decimal.Decimal();
+        return Decimal(UInt128_t::toString(value.getValue<uint128_t>()));
+    }
     case LogicalTypeID::FLOAT: {
         return py::cast(value.getValue<float>());
     }
@@ -327,10 +331,12 @@ py::object PyQueryResult::convertValueToPyObject(const Value& value) {
     case LogicalTypeID::INTERNAL_ID: {
         return convertNodeIdToPyDict(value.getValue<nodeID_t>());
     }
-
-    default:
+    case LogicalTypeID::ANY:
+    case LogicalTypeID::POINTER: {
         throw NotImplementedException("Unsupported type: " + dataType.toString());
     }
+    }
+    UNREACHABLE_CODE;
 }
 
 py::object PyQueryResult::getAsDF() {

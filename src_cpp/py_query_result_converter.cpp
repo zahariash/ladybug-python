@@ -1,6 +1,7 @@
 #include "include/py_query_result_converter.h"
 
 #include "cached_import/py_cached_import.h"
+#include "common/exception/not_implemented.h"
 #include "common/types/value/value.h"
 #include "include/py_query_result.h"
 
@@ -23,6 +24,9 @@ void NPArrayWrapper::appendElement(Value* value) {
         } break;
         case LogicalTypeID::INT128: {
             Int128_t::tryCast(value->getValue<int128_t>(), ((double*)dataBuffer)[numElements]);
+        } break;
+        case LogicalTypeID::UINT128: {
+            UInt128_t::tryCast(value->getValue<uint128_t>(), ((double*)dataBuffer)[numElements]);
         } break;
         case LogicalTypeID::SERIAL:
         case LogicalTypeID::INT64: {
@@ -93,7 +97,8 @@ void NPArrayWrapper::appendElement(Value* value) {
         case LogicalTypeID::MAP:
         case LogicalTypeID::STRUCT:
         case LogicalTypeID::NODE:
-        case LogicalTypeID::REL: {
+        case LogicalTypeID::REL:
+        case LogicalTypeID::INTERNAL_ID: {
             ((py::object*)dataBuffer)[numElements] = PyQueryResult::convertValueToPyObject(*value);
         } break;
         case LogicalTypeID::ARRAY:
@@ -103,7 +108,9 @@ void NPArrayWrapper::appendElement(Value* value) {
         case LogicalTypeID::RECURSIVE_REL: {
             ((py::dict*)dataBuffer)[numElements] = PyQueryResult::convertValueToPyObject(*value);
         } break;
-        default: {
+        // convertToArrayType() rejects these, so no column holds them.
+        case LogicalTypeID::ANY:
+        case LogicalTypeID::POINTER: {
             UNREACHABLE_CODE;
         }
         }
@@ -114,7 +121,8 @@ void NPArrayWrapper::appendElement(Value* value) {
 py::dtype NPArrayWrapper::convertToArrayType(const LogicalType& type) {
     std::string dtype;
     switch (type.getLogicalTypeID()) {
-    case LogicalTypeID::INT128: {
+    case LogicalTypeID::INT128:
+    case LogicalTypeID::UINT128: {
         dtype = "float64";
     } break;
     case LogicalTypeID::SERIAL:
@@ -176,6 +184,7 @@ py::dtype NPArrayWrapper::convertToArrayType(const LogicalType& type) {
     case LogicalTypeID::STRUCT:
     case LogicalTypeID::NODE:
     case LogicalTypeID::REL:
+    case LogicalTypeID::INTERNAL_ID:
     case LogicalTypeID::LIST:
     case LogicalTypeID::ARRAY:
     case LogicalTypeID::STRING:
@@ -183,8 +192,9 @@ py::dtype NPArrayWrapper::convertToArrayType(const LogicalType& type) {
     case LogicalTypeID::RECURSIVE_REL: {
         dtype = "object";
     } break;
-    default: {
-        UNREACHABLE_CODE;
+    case LogicalTypeID::ANY:
+    case LogicalTypeID::POINTER: {
+        throw NotImplementedException("Unsupported type: " + type.toString());
     }
     }
     return py::dtype(dtype);
