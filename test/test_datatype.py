@@ -7,6 +7,7 @@ from uuid import UUID
 
 import pytest
 import pytz
+from conftest import _using_capi_backend
 from ladybug.constants import DST, ID, LABEL, NODES, RELS, SRC
 from type_aliases import ConnDB
 
@@ -92,6 +93,18 @@ def test_int128(conn_db_readonly: ConnDB) -> None:
     assert result.has_next()
     assert result.get_next() == [1844674407370955161811111111]
     assert not result.has_next()
+    result.close()
+
+
+def test_uint128(conn_db_readonly: ConnDB) -> None:
+    conn, _ = conn_db_readonly
+    value = "cast('1267650600228229401496703205377' AS UINT128)"
+    result = conn.execute(f"RETURN {value}, [{value}, NULL]")
+    row = result.get_next()
+    assert row == [2**100 + 1, [2**100 + 1, None]]
+    # The C-API backend returns an int (#91).
+    if not _using_capi_backend():
+        assert isinstance(row[0], Decimal)
     result.close()
 
 

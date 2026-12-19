@@ -546,6 +546,31 @@ def test_get_df_unicode(conn_db_readonly: ConnDB) -> None:
     ]
 
 
+def test_get_df_internal_id(conn_db_readonly: ConnDB) -> None:
+    conn, _ = conn_db_readonly
+    query = """MATCH (a:person)-[r:knows]->(c:person) WHERE a.ID = 0 AND c.ID = 2
+        OPTIONAL MATCH (a)-[:knows]->(b:person) WHERE b.ID = -1
+        RETURN id(a) AS a, id(r) AS r, id(b) AS b"""
+    row = conn.execute(query).get_next()
+    assert row[0] is not None
+    assert row[1] is not None
+    assert row[2] is None
+    res = conn.execute(query).get_as_df()
+    assert res["a"].tolist() == [row[0]]
+    assert res["r"].tolist() == [row[1]]
+    assert res["b"].isna().tolist() == [True]
+
+
+def test_get_df_uint128(conn_db_readonly: ConnDB) -> None:
+    conn, _ = conn_db_readonly
+    res = conn.execute(
+        "UNWIND [cast('1267650600228229401496703205377' AS UINT128), NULL] AS u RETURN u"
+    ).get_as_df()
+    assert res["u"].dtype == "float64"
+    assert math.isclose(res["u"][0], 2**100)
+    assert math.isnan(res["u"][1])
+
+
 def test_get_df_decimal(conn_db_readonly: ConnDB) -> None:
     conn, _ = conn_db_readonly
     res = conn.execute(
