@@ -1,5 +1,7 @@
 #include "include/py_query_result_converter.h"
 
+#include <algorithm>
+
 #include "cached_import/py_cached_import.h"
 #include "common/types/value/value.h"
 #include "include/py_query_result.h"
@@ -11,11 +13,13 @@ NPArrayWrapper::NPArrayWrapper(const LogicalType& type, uint64_t numFlatTuple)
     : type{type.copy()}, numElements{0} {
     data = py::array(convertToArrayType(type), numFlatTuple);
     dataBuffer = (uint8_t*)data.mutable_data();
+    pythonObjects = data.dtype().kind() == 'O';
     mask = py::array(py::dtype("bool"), numFlatTuple);
+    maskBuffer = (uint8_t*)mask.mutable_data();
 }
 
 void NPArrayWrapper::appendElement(Value* value) {
-    ((uint8_t*)mask.mutable_data())[numElements] = value->isNull();
+    maskBuffer[numElements] = value->isNull();
     if (!value->isNull()) {
         switch (type.getLogicalTypeID()) {
         case LogicalTypeID::BOOL: {
@@ -80,9 +84,7 @@ void NPArrayWrapper::appendElement(Value* value) {
         } break;
         case LogicalTypeID::JSON:
         case LogicalTypeID::STRING: {
-            auto val = value->getValue<std::string>();
-            py::str result(val);
-            ((py::str*)dataBuffer)[numElements] = result;
+            ((py::str*)dataBuffer)[numElements] = py::str(value->strVal);
         } break;
         case LogicalTypeID::BLOB: {
             ((py::bytes*)dataBuffer)[numElements] = PyQueryResult::convertValueToPyObject(*value);
@@ -111,6 +113,25 @@ void NPArrayWrapper::appendElement(Value* value) {
     numElements++;
 }
 
+void NPArrayWrapper::appendString(std::optional<std::string_view> value) {
+    maskBuffer[numElements] = !value.has_value();
+    if (value.has_value()) {
+        ((py::str*)dataBuffer)[numElements] = py::str(value->data(), value->size());
+    }
+    numElements++;
+}
+
+bool NPArrayWrapper::holdsStrings() const {
+    auto typeID = type.getLogicalTypeID();
+    return typeID == LogicalTypeID::STRING || typeID == LogicalTypeID::JSON;
+}
+
+bool NPArrayWrapper::holdsPythonObjects() const {
+    return pythonObjects;
+}
+
+// A type mapped to a dtype other than object is read without the GIL (fillReleasingGil), so its
+// appendElement case must not touch Python objects.
 py::dtype NPArrayWrapper::convertToArrayType(const LogicalType& type) {
     std::string dtype;
     switch (type.getLogicalTypeID()) {
@@ -196,12 +217,115 @@ QueryResultConverter::QueryResultConverter(QueryResult* queryResult) : queryResu
     }
 }
 
+// Numbers, dates and bools go straight into the numpy buffers without the GIL. Strings are
+// copied out and turned into Python strings with the GIL once STRING_BATCH_BYTES of them are
+// buffered, which bounds both the extra memory and how long each handoff holds the GIL; results
+// without strings hand the GIL back once. Smaller batches wait for the GIL more often when
+// another thread is busy, larger ones hold it longer per handoff.
+static constexpr uint64_t STRING_BATCH_BYTES = 16 * 1024 * 1024;
+// Creating a Python string costs per string as well as per byte, so each string also counts as
+// this many bytes towards a batch.
+static constexpr uint64_t STRING_CELL_BYTES = 40;
+
+namespace {
+
+// One column's strings from a batch of rows, kept in one buffer so that buffering them allocates
+// and frees nothing per string.
+struct StringBatch {
+    std::string bytes;
+    std::vector<uint64_t> ends;
+    std::vector<uint8_t> nulls;
+
+    void reserve(uint64_t numStrings) {
+        ends.reserve(numStrings);
+        nulls.reserve(numStrings);
+    }
+
+    // Returns what the string counts towards the batch.
+    uint64_t append(const Value& value) {
+        auto isNull = value.isNull();
+        nulls.push_back(isNull);
+        if (!isNull) {
+            bytes += value.strVal;
+        }
+        ends.push_back(bytes.size());
+        return STRING_CELL_BYTES + (isNull ? 0 : value.strVal.size());
+    }
+
+    void flushTo(NPArrayWrapper& column) {
+        uint64_t start = 0;
+        for (uint64_t i = 0; i < ends.size(); i++) {
+            if (nulls[i]) {
+                column.appendString(std::nullopt);
+            } else {
+                column.appendString(std::string_view(bytes.data() + start, ends[i] - start));
+            }
+            start = ends[i];
+        }
+        bytes.clear();
+        ends.clear();
+        nulls.clear();
+    }
+};
+
+} // namespace
+
+void QueryResultConverter::fillReleasingGil() {
+    std::vector<StringBatch> strings(columns.size());
+    uint64_t numStringColumns = std::count_if(columns.begin(), columns.end(),
+        [](const auto& column) { return column->holdsStrings(); });
+    if (numStringColumns > 0) {
+        // A batch ends at the row that takes it to STRING_BATCH_BYTES, so it has at most this
+        // many rows and these vectors never reallocate.
+        auto maxRowsPerBatch = std::min<uint64_t>(queryResult->getNumTuples(),
+            STRING_BATCH_BYTES / (STRING_CELL_BYTES * numStringColumns) + 1);
+        for (auto i = 0u; i < columns.size(); i++) {
+            if (columns[i]->holdsStrings()) {
+                strings[i].reserve(maxRowsPerBatch);
+            }
+        }
+    }
+    auto done = false;
+    while (!done) {
+        uint64_t bufferedBytes = 0;
+        {
+            py::gil_scoped_release release;
+            while (bufferedBytes < STRING_BATCH_BYTES) {
+                if (!queryResult->hasNext()) {
+                    done = true;
+                    break;
+                }
+                auto flatTuple = queryResult->getNext();
+                for (auto i = 0u; i < columns.size(); i++) {
+                    auto* value = flatTuple->getValue(i);
+                    if (columns[i]->holdsStrings()) {
+                        bufferedBytes += strings[i].append(*value);
+                    } else {
+                        columns[i]->appendElement(value);
+                    }
+                }
+            }
+        }
+        for (auto i = 0u; i < columns.size(); i++) {
+            strings[i].flushTo(*columns[i]);
+        }
+    }
+}
+
 py::object QueryResultConverter::toDF() {
     queryResult->resetIterator();
-    while (queryResult->hasNext()) {
-        auto flatTuple = queryResult->getNext();
-        for (auto i = 0u; i < columns.size(); i++) {
-            columns[i]->appendElement(flatTuple->getValue(i));
+    auto readWithoutGil = std::none_of(columns.begin(), columns.end(),
+        [](const auto& column) { return column->holdsPythonObjects() && !column->holdsStrings(); });
+    if (readWithoutGil) {
+        fillReleasingGil();
+    } else {
+        // Nodes, lists, structs and the like are converted straight from the result: copying
+        // them out to convert later would cost more than the GIL time it frees.
+        while (queryResult->hasNext()) {
+            auto flatTuple = queryResult->getNext();
+            for (auto i = 0u; i < columns.size(); i++) {
+                columns[i]->appendElement(flatTuple->getValue(i));
+            }
         }
     }
     py::dict result;

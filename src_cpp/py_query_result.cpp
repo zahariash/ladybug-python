@@ -463,8 +463,14 @@ py::object PyQueryResult::convertValueToPyObject(const Value& value) {
     }
 }
 
+// Not a call_guard: the result state is pinned before the GIL is released, and the numpy arrays
+// and the DataFrame are built with it held.
 py::object PyQueryResult::getAsDF() {
-    return QueryResultConverter(&refState().ref()).toDF();
+    // Keeps the result alive while the GIL is released, even if another thread closes it.
+    auto keepAlive = state;
+    auto& queryResult = refState().ref();
+    ResultInUse inUse(*keepAlive);
+    return QueryResultConverter(&queryResult).toDF();
 }
 
 // Not a call_guard: the result state is pinned before the GIL is released, and the batches are
