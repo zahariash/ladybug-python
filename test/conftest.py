@@ -3,8 +3,10 @@ from __future__ import annotations
 import re
 import shutil
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from capi_xfails import CAPI_XFAILS
@@ -30,6 +32,33 @@ def _using_capi_backend() -> bool:
         db = lb.Database(":memory:", lazy_init=True)
         _USING_CAPI_BACKEND = not db._use_pybind_backend
     return _USING_CAPI_BACKEND
+
+
+# A 4M-row result for the GIL export tests.
+EXPORT_SIDE = 2000
+EXPORT_QUERY = (
+    f"WITH range(1, {EXPORT_SIDE}) AS r UNWIND r AS x UNWIND r AS y RETURN x, y"
+)
+
+
+def start_conversion_and_wait_until_in_use(
+    result: lb.QueryResult, method: str
+) -> tuple[threading.Thread, list[Any]]:
+    """Run result.<method>() in a worker; return once another thread's call is refused."""
+    out: list[Any] = []
+    worker = threading.Thread(target=lambda: out.append(getattr(result, method)()))
+    worker.start()
+    while worker.is_alive():
+        try:
+            result.has_next()
+        except RuntimeError as e:
+            refusal = str(e)
+            break
+        time.sleep(0.001)
+    else:
+        pytest.fail(f"{method}() finished before another thread's call was refused")
+    assert "in use by another thread" in refusal
+    return worker, out
 
 
 def pytest_collection_modifyitems(
